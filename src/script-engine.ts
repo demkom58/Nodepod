@@ -2034,7 +2034,9 @@ function buildResolver(
         },
         getOwnPropertyDescriptor(_t, prop) {
           if (!rec.exports) return undefined;
-          return Object.getOwnPropertyDescriptor(rec.exports as any, prop);
+          const d = Object.getOwnPropertyDescriptor(rec.exports as any, prop);
+          if (d) d.configurable = true;
+          return d;
         },
       });
     }
