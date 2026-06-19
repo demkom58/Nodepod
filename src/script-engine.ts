@@ -836,33 +836,42 @@ function createSyncPromise(): typeof Promise {
 
 const SyncPromiseClass = createSyncPromise();
 
+const ASYNC_READY: unique symbol = Symbol.for("nodepod.asyncReady");
+
+function toNamespace(loaded: unknown): unknown {
+  if (
+    loaded &&
+    (typeof loaded === "object" || typeof loaded === "function") &&
+    ("default" in (loaded as object) || "__esModule" in (loaded as object))
+  ) {
+    return loaded;
+  }
+  const spread =
+    loaded && (typeof loaded === "object" || typeof loaded === "function")
+      ? Object.getOwnPropertyNames(loaded as object).reduce(
+          (acc, key) => {
+            acc[key] = (loaded as Record<string, unknown>)[key];
+            return acc;
+          },
+          {} as Record<string, unknown>,
+        )
+      : {};
+  return { default: loaded, ...spread };
+}
+
 function makeDynamicLoader(
   resolver: ResolverFn,
-): (specifier: string) => SyncThenable<unknown> {
-  return (specifier: string): SyncThenable<unknown> => {
+): (specifier: string) => SyncThenable<unknown> | Promise<unknown> {
+  return (specifier: string): SyncThenable<unknown> | Promise<unknown> => {
     const loaded = resolver(specifier);
-    // Functions can have named exports as properties (e.g. Module.createRequire)
-    if (
-      loaded &&
-      (typeof loaded === "object" || typeof loaded === "function") &&
-      ("default" in (loaded as object) || "__esModule" in (loaded as object))
-    ) {
-      return new SyncThenable(loaded);
+    const ready =
+      loaded && typeof loaded === "object"
+        ? (loaded as Record<symbol, unknown>)[ASYNC_READY]
+        : undefined;
+    if (ready && typeof (ready as PromiseLike<unknown>).then === "function") {
+      return globalThis.Promise.resolve(ready).then(() => toNamespace(loaded));
     }
-    const spread =
-      loaded && (typeof loaded === "object" || typeof loaded === "function")
-        ? Object.getOwnPropertyNames(loaded as object).reduce(
-            (acc, key) => {
-              acc[key] = (loaded as any)[key];
-              return acc;
-            },
-            {} as Record<string, unknown>,
-          )
-        : {};
-    return new SyncThenable({
-      default: loaded,
-      ...spread,
-    });
+    return new SyncThenable(toNamespace(loaded));
   };
 }
 
@@ -1656,7 +1665,7 @@ function buildResolver(
     const isCjs = resolved.endsWith(".cjs");
     const moduleHasTLA = !isCjs && hasTopLevelAwait(processedCode);
     const useFullDeAsync = deAsyncImports || moduleHasTLA;
-    if (!isCjs)
+    if (!isCjs && !moduleHasTLA)
       processedCode = stripTopLevelAwait(
         processedCode,
         deAsyncImports ? "full" : "topLevelOnly",
@@ -1679,7 +1688,10 @@ function buildResolver(
 
     try {
       const metaUrl = "file://" + resolved;
-      const wrapper = buildModuleWrapper(processedCode);
+      const wrapper = buildModuleWrapper(
+        processedCode,
+        moduleHasTLA ? { async: true, useNativePromise: true } : {},
+      );
 
       let fn;
       try {
@@ -1698,19 +1710,37 @@ function buildResolver(
       }
 
       const asyncLoader = makeDynamicLoader(childResolver);
-      fn(
-        record.exports,
-        childResolver,
-        record,
-        resolved,
-        dir,
-        proc,
-        wrappedConsole,
-        { url: metaUrl, dirname: dir, filename: resolved },
-        asyncLoader,
-        syncAwait,
-        SyncPromiseClass,
-      );
+      if (moduleHasTLA) {
+        const ready = (fn as (...a: unknown[]) => Promise<unknown>)(
+          record.exports,
+          childResolver,
+          record,
+          resolved,
+          dir,
+          proc,
+          wrappedConsole,
+          { url: metaUrl, dirname: dir, filename: resolved },
+          asyncLoader,
+          syncAwait,
+          SyncPromiseClass,
+        );
+        (record as unknown as { __tlaReady: Promise<unknown> }).__tlaReady =
+          globalThis.Promise.resolve(ready);
+      } else {
+        fn(
+          record.exports,
+          childResolver,
+          record,
+          resolved,
+          dir,
+          proc,
+          wrappedConsole,
+          { url: metaUrl, dirname: dir, filename: resolved },
+          asyncLoader,
+          syncAwait,
+          SyncPromiseClass,
+        );
+      }
 
       record.loaded = true;
       (globalThis as any).__loadModuleDepth = _loadDepth - 1;
@@ -2015,9 +2045,11 @@ function buildResolver(
     }
     // Proxy for async WASM — reads from rec.exports at access time so
     // reassigned module.exports is picked up after compilation finishes
-    if ((rec as any).__wasmReady) {
+    if ((rec as any).__wasmReady || (rec as any).__tlaReady) {
       return new Proxy(Object.create(null), {
         get(_t, prop) {
+          if (prop === ASYNC_READY)
+            return (rec as any).__tlaReady || (rec as any).__wasmReady;
           const ex = rec.exports as any;
           if (ex && prop in ex) return ex[prop];
           return undefined;
