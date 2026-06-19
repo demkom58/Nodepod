@@ -451,9 +451,13 @@ async function __wasmInstantiate(moduleOrBytes, imports) {
 `;
   }
 
+  const esmReattach = isEsmModule
+    ? '\n;if (typeof exports !== "undefined" && exports !== module.exports && exports && typeof exports === "object") { try { Object.assign(module.exports, exports); } catch (e) {} }\n'
+    : "";
+
   return `(function($exports, $require, $module, $filename, $dirname, $process, $console, $importMeta, $asyncLoad, $syncAwait, $SyncPromise) {
 ${vars}return (${fnKeyword}() {
-${code}
+${code}${esmReattach}
 }).call(this);
 })`;
 }
